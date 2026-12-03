@@ -271,13 +271,14 @@
       shortcut: "Alt+1",
       images: [
         { src: "guide-images/dashboard-services-stack.jpg", caption: "Unified Apache 2.4 + PHP 8.x + MariaDB/MySQL (:3306) Full-Stack Architecture" },
+        { src: "guide-images/mailpit-web-inbox.jpg", caption: "Built-in Mailpit Web Inbox (:8025) — HTML/CSS preview, Desktop/Tablet/Mobile widths, Extracted Links, Headers, Raw .eml & Multi-Select Delete" },
       ],
       steps: [
         "Start <strong>Apache Web Server</strong> (port <code>8080</code>) on the Dashboard — PHP 8.x runs integrated inside Apache 2.4.",
         "Place HTML or PHP project folders inside <code>www/</code>, or click <strong>Deploy .zip</strong> on the Apache row to deploy a zipped site directly into <code>www/</code>.",
         "Click <strong>Open Site</strong> on the Apache card to visit <code>http://localhost:8080/</code> in your browser.",
         "Scroll to the <strong>Full-Stack Architecture</strong> card on Dashboard and click <strong>📋 Copy PHP PDO Snippet</strong> for a ready-to-use, hardened <code>utf8mb4</code> prepared-statement PHP connection script.",
-        "Start <strong>Mailpit</strong> to capture outgoing local emails via SMTP on port <code>1025</code> and view them in the Mailpit web inbox at <code>http://localhost:8025/</code>.",
+        "Start <strong>Mailpit</strong> to capture outgoing local emails via SMTP on port <code>1025</code> and preview full HTML/CSS templates, responsive Desktop/Tablet/Mobile views, extracted links, headers, <code>.eml</code> downloads, and multi-select bulk delete at <code>http://localhost:8025/</code>.",
       ],
       tip: "Switch between PHP 8.2, 8.3, and 8.4 directly from the PHP version dropdown on Dashboard — Apache reloads with the chosen PHP version.",
       actions: [

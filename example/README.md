@@ -132,6 +132,13 @@ Connect and manage **cPanel / Plesk / Hostinger (MySQL)**, **MonsterASP.NET / Sm
 
 ---
 
+### Built-in Mailpit Web Inbox (HTML/CSS Preview, Multi-Select & SMTP `:1025`)
+Capture Laravel, PHP, ASP.NET, Node.js, and Python emails locally on `127.0.0.1:1025` with full MIME / `quoted-printable` / `base64` / inline `cid:` HTML & CSS rendering, **Desktop / Tablet / Mobile** responsive preview, **Text / HTML Source / Extracted Links / Headers / Raw** tabs, `.eml` downloads, search/filters, **Dark/Light** UI toggle, and **Select All / multi-select** bulk delete.
+
+![Built-in Mailpit Web Inbox](mailpit-web-inbox.jpg)
+
+---
+
 ## 7. Portable Engine Versions, Config & Logs, and Built-in Terminal
 
 ### Portable Versions Manager (Apache, PHP, MariaDB, MySQL, PostgreSQL, MS SQL, Redis, Mailpit)

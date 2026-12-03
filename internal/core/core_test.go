@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2374,6 +2375,93 @@ func TestRedisRealBinarySmoke(t *testing.T) {
 	}
 	if err := m.Stop("redis"); err != nil {
 		t.Fatalf("Stop failed: %v", err)
+	}
+}
+
+func TestMailpitMIMELaravelQuotedPrintableAndBackfill(t *testing.T) {
+	rawLaravel := strings.Join([]string{
+		"From: =?UTF-8?Q?Laravel_Support?= <hello@example.com>",
+		"To: dariuscumpio@gmail.com",
+		"Subject: Reset Admin Password | JustClick Integrated Solutions Inc.",
+		"MIME-Version: 1.0",
+		"Content-Type: multipart/alternative; boundary=TNc1t80O",
+		"",
+		"--TNc1t80O",
+		"Content-Type: text/plain; charset=utf-8",
+		"Content-Transfer-Encoding: quoted-printable",
+		"",
+		"Hello,",
+		"",
+		"Reset Password: http://127.0.0.1:8000/reset-password/a=",
+		"77fcb034?email=3Ddariuscumpio%40gmail.com",
+		"",
+		"=C2=A9 2026 Laravel. All rights reserved.",
+		"--TNc1t80O",
+		"Content-Type: text/html; charset=utf-8",
+		"Content-Transfer-Encoding: quoted-printable",
+		"",
+		"<!DOCTYPE html><html><body style=3D\"background-color: #ffffff;\">",
+		"<a href=3D\"http://127.0.0.1:8000/reset-password/a=",
+		"77fcb034?email=3Ddariuscumpio%40gmail.com\" class=3D\"button\">Reset Password</a>",
+		"<p>=C2=A9 2026 Laravel.</p></body></html>",
+		"--TNc1t80O--",
+		"",
+	}, "\r\n")
+
+	dir := t.TempDir()
+	ms := loadMailStore(dir)
+	saved := ms.add("hello@example.com", []string{"dariuscumpio@gmail.com"}, rawLaravel)
+
+	if saved.From != "Laravel Support <hello@example.com>" {
+		t.Fatalf("expected RFC 2047 decoded From, got %q", saved.From)
+	}
+	wantURL := "http://127.0.0.1:8000/reset-password/a77fcb034?email=dariuscumpio%40gmail.com"
+	if !strings.Contains(saved.Text, wantURL) || !strings.Contains(saved.Text, "© 2026 Laravel.") {
+		t.Fatalf("expected decoded plain text with URL & copyright, got:\n%s", saved.Text)
+	}
+	if strings.Contains(saved.Text, "=3D") || strings.Contains(saved.Text, "--TNc1t80O") {
+		t.Fatalf("plain text still contains raw MIME/QP artifacts:\n%s", saved.Text)
+	}
+	if !strings.Contains(saved.HTML, `style="background-color: #ffffff;"`) || !strings.Contains(saved.HTML, `href="`+wantURL+`"`) || !strings.Contains(saved.HTML, "© 2026 Laravel.") {
+		t.Fatalf("expected decoded HTML with CSS & clean href, got:\n%s", saved.HTML)
+	}
+
+	// Verify inline CID base64 image rewriting in multipart/related
+	rawCID := strings.Join([]string{
+		"From: App <app@local>",
+		"To: dev@local",
+		"Subject: Inline Logo",
+		"MIME-Version: 1.0",
+		"Content-Type: multipart/related; boundary=REL1",
+		"",
+		"--REL1",
+		"Content-Type: text/html; charset=utf-8",
+		"",
+		`<img src="cid:logo1@local" />`,
+		"--REL1",
+		"Content-Type: image/png; name=\"logo.png\"",
+		"Content-Transfer-Encoding: base64",
+		"Content-ID: <logo1@local>",
+		"Content-Disposition: inline; filename=\"logo.png\"",
+		"",
+		"iVBORw0KGgo=",
+		"--REL1--",
+	}, "\r\n")
+	cidMail := ms.add("app@local", []string{"dev@local"}, rawCID)
+	if !strings.Contains(cidMail.HTML, `src="data:image/png;base64,iVBORw0KGgo="`) {
+		t.Fatalf("expected cid image to be inlined as data URI, got:\n%s", cidMail.HTML)
+	}
+
+	// Verify legacy messages.json (without html/text fields) auto-hydrates on loadMailStore
+	legacyDir := t.TempDir()
+	legacyJSON := `[{"id":"legacy-1","from":"Laravel <hello@example.com>","to":["dariuscumpio@gmail.com"],"subject":"Reset Admin Password","date":"2026-12-03 15:57:07","size":100,"body":"--TNc1t80O raw","raw":` + strconv.Quote(rawLaravel) + `}]`
+	if err := os.WriteFile(filepath.Join(legacyDir, "messages.json"), []byte(legacyJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msLegacy := loadMailStore(legacyDir)
+	list := msLegacy.list()
+	if len(list) != 1 || !strings.Contains(list[0].HTML, `href="`+wantURL+`"`) {
+		t.Fatalf("expected legacy message to auto-hydrate HTML on load, got: %+v", list)
 	}
 }
 

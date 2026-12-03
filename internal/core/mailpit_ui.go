@@ -228,6 +228,40 @@ const mailpitWebUIHTML = `<!DOCTYPE html>
     }
     .link-btn:hover { color: var(--accent); }
 
+    .select-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 12px;
+      background: var(--panel-elev);
+      border-bottom: 1px solid var(--border);
+      min-height: 36px;
+    }
+    .sel-all-lbl {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-soft);
+      cursor: pointer;
+      user-select: none;
+    }
+    .sel-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .chk {
+      width: 15px;
+      height: 15px;
+      accent-color: var(--accent);
+      cursor: pointer;
+      margin: 0;
+      flex: 0 0 auto;
+    }
+
     .list-pane {
       flex: 1;
       overflow-y: auto;
@@ -236,14 +270,17 @@ const mailpitWebUIHTML = `<!DOCTYPE html>
     .msg-item {
       position: relative;
       display: grid;
-      grid-template-columns: 34px 1fr;
-      gap: 10px;
-      padding: 12px 14px;
+      grid-template-columns: 18px 34px 1fr;
+      align-items: start;
+      gap: 9px;
+      padding: 12px 12px 12px 12px;
       border-bottom: 1px solid var(--border);
       cursor: pointer;
       transition: background 0.12s;
     }
+    .msg-item .chk { margin-top: 10px; }
     .msg-item:hover { background: var(--hover); }
+    .msg-item.selected { background: rgba(20, 184, 166, 0.11); }
     .msg-item.active {
       background: var(--active);
       box-shadow: inset 3px 0 0 var(--accent);
@@ -698,6 +735,17 @@ const mailpitWebUIHTML = `<!DOCTYPE html>
           <button class="link-btn" id="btnMarkAll">Mark all read</button>
         </div>
       </div>
+      <div class="select-bar" id="selectBar">
+        <label class="sel-all-lbl">
+          <input type="checkbox" class="chk" id="chkSelectAll" />
+          <span id="selAllText">Select all</span>
+        </label>
+        <div class="sel-actions" id="selActions" style="display:none">
+          <button class="btn sm secondary" id="btnMarkSel" title="Mark selected emails read">✓ Read</button>
+          <button class="btn sm danger" id="btnDelSel" title="Delete selected emails">🗑 Delete</button>
+          <button class="btn sm secondary" id="btnClearSel" title="Clear selection">✕</button>
+        </div>
+      </div>
       <div class="list-pane" id="msgList"></div>
     </aside>
 
@@ -735,6 +783,8 @@ const mailpitWebUIHTML = `<!DOCTYPE html>
       let activeViewport = "desktop";
       let activeFilter = "all";
       let searchQuery = "";
+      let selectedIds = new Set();
+      let lastCheckedId = "";
       let lastListSig = "";
       let lastRenderSig = "";
 
@@ -871,6 +921,29 @@ const mailpitWebUIHTML = `<!DOCTYPE html>
         } catch {}
       }
 
+      function syncSelectBar(visibleList) {
+        const chk = $("chkSelectAll");
+        const lbl = $("selAllText");
+        const acts = $("selActions");
+        const delBtn = $("btnDelSel");
+        const totalVis = visibleList.length;
+        const selVis = visibleList.filter((m) => selectedIds.has(m.id)).length;
+        const selTotal = selectedIds.size;
+
+        chk.disabled = totalVis === 0;
+        chk.checked = totalVis > 0 && selVis === totalVis;
+        chk.indeterminate = selVis > 0 && selVis < totalVis;
+
+        if (selTotal > 0) {
+          lbl.textContent = selTotal + " selected";
+          acts.style.display = "flex";
+          delBtn.textContent = "🗑 Delete (" + selTotal + ")";
+        } else {
+          lbl.textContent = totalVis > 0 ? "Select all (" + totalVis + ")" : "Select all";
+          acts.style.display = "none";
+        }
+      }
+
       function updateCounts() {
         const total = messages.length;
         const unread = messages.filter((m) => !m.read).length;
@@ -882,12 +955,17 @@ const mailpitWebUIHTML = `<!DOCTYPE html>
           const r = await fetch("/api/messages");
           const data = await r.json();
           messages = data.messages || [];
+          const validIds = new Set(messages.map((m) => m.id));
+          for (const id of Array.from(selectedIds)) {
+            if (!validIds.has(id)) selectedIds.delete(id);
+          }
           smtpPort = data.smtpPort || 1025;
           $("smtpText").textContent = "SMTP 127.0.0.1:" + smtpPort;
           $("smtpEnvCode").textContent =
             "MAIL_MAILER=smtp\nMAIL_HOST=127.0.0.1\nMAIL_PORT=" + smtpPort + "\nMAIL_USERNAME=null\nMAIL_PASSWORD=null\nMAIL_ENCRYPTION=null\nMAIL_FROM_ADDRESS=\"hello@example.com\"";
           updateCounts();
-          const sig = messages.map((m) => m.id + ":" + (m.read ? 1 : 0) + ":" + (m.html ? 1 : 0)).join("|") + "::" + activeFilter + "::" + searchQuery;
+          const selSig = Array.from(selectedIds).sort().join(",");
+          const sig = messages.map((m) => m.id + ":" + (m.read ? 1 : 0) + ":" + (m.html ? 1 : 0)).join("|") + "::" + activeFilter + "::" + searchQuery + "::" + selSig;
           if (force || sig !== lastListSig) {
             lastListSig = sig;
             renderList();
@@ -897,6 +975,7 @@ const mailpitWebUIHTML = `<!DOCTYPE html>
 
       function renderList() {
         const list = filteredMessages();
+        syncSelectBar(list);
         const el = $("msgList");
         if (!list.length) {
           el.innerHTML = messages.length
@@ -917,8 +996,10 @@ const mailpitWebUIHTML = `<!DOCTYPE html>
         el.innerHTML = list.map((m) => {
           const timePart = (m.date || "").split(" ")[1] || m.date || "";
           const attCount = (m.attachments || []).filter((a) => !a.inline).length;
+          const isSel = selectedIds.has(m.id);
           return (
-            '<div class="msg-item ' + (m.id === activeId ? "active " : "") + (!m.read ? "unread" : "") + '" data-id="' + esc(m.id) + '">' +
+            '<div class="msg-item ' + (m.id === activeId ? "active " : "") + (isSel ? "selected " : "") + (!m.read ? "unread" : "") + '" data-id="' + esc(m.id) + '">' +
+              '<input type="checkbox" class="chk" data-chk="' + esc(m.id) + '" ' + (isSel ? "checked" : "") + ' title="Select email (Shift+click for range)" />' +
               '<div class="avatar">' + esc(initials(m.from)) + (!m.read ? '<span class="unread-dot"></span>' : "") + '</div>' +
               '<div class="msg-col">' +
                 '<div class="msg-row1">' +
@@ -1102,21 +1183,53 @@ const mailpitWebUIHTML = `<!DOCTYPE html>
         });
       }
 
-      async function deleteMsg(id) {
+      async function deleteMsgs(ids) {
+        if (!ids || !ids.length) return;
         await fetch("/api/delete", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id }),
+          body: JSON.stringify({ ids }),
         });
-        if (activeId === id) {
+        const drop = new Set(ids);
+        for (const id of ids) selectedIds.delete(id);
+        if (drop.has(activeId)) {
           activeId = "";
           lastRenderSig = "";
         }
-        toast("Email deleted");
+        toast(ids.length === 1 ? "Email deleted" : "Deleted " + ids.length + " emails");
         await load(true);
       }
 
+      async function deleteMsg(id) {
+        await deleteMsgs([id]);
+      }
+
       $("msgList").onclick = async (e) => {
+        const chk = e.target.closest("[data-chk]");
+        if (chk) {
+          e.stopPropagation();
+          const id = chk.dataset.chk;
+          const checked = chk.checked;
+          if (e.shiftKey && lastCheckedId) {
+            const list = filteredMessages();
+            const a = list.findIndex((m) => m.id === lastCheckedId);
+            const b = list.findIndex((m) => m.id === id);
+            if (a !== -1 && b !== -1) {
+              const [lo, hi] = a < b ? [a, b] : [b, a];
+              for (let i = lo; i <= hi; i++) {
+                if (checked) selectedIds.add(list[i].id);
+                else selectedIds.delete(list[i].id);
+              }
+            }
+          } else {
+            if (checked) selectedIds.add(id);
+            else selectedIds.delete(id);
+          }
+          lastCheckedId = id;
+          lastListSig = "";
+          renderList();
+          return;
+        }
         const del = e.target.closest("[data-del]");
         if (del) {
           e.stopPropagation();
@@ -1133,6 +1246,46 @@ const mailpitWebUIHTML = `<!DOCTYPE html>
           lastListSig = "";
           renderList();
         }
+      };
+
+      $("chkSelectAll").onchange = (e) => {
+        const list = filteredMessages();
+        if (e.target.checked) {
+          list.forEach((m) => selectedIds.add(m.id));
+        } else {
+          list.forEach((m) => selectedIds.delete(m.id));
+        }
+        lastListSig = "";
+        renderList();
+      };
+
+      $("btnClearSel").onclick = () => {
+        selectedIds.clear();
+        lastCheckedId = "";
+        lastListSig = "";
+        renderList();
+      };
+
+      $("btnDelSel").onclick = async () => {
+        const ids = Array.from(selectedIds);
+        if (!ids.length) return;
+        await deleteMsgs(ids);
+      };
+
+      $("btnMarkSel").onclick = async () => {
+        const ids = Array.from(selectedIds);
+        if (!ids.length) return;
+        await fetch("/api/mark-read", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids }),
+        });
+        const set = new Set(ids);
+        messages.forEach((m) => { if (set.has(m.id)) m.read = true; });
+        updateCounts();
+        lastListSig = "";
+        renderList();
+        toast("Marked " + ids.length + " read");
       };
 
       $("filterPills").onclick = (e) => {
@@ -1172,6 +1325,8 @@ const mailpitWebUIHTML = `<!DOCTYPE html>
       $("btnClear").onclick = async () => {
         if (!messages.length) return;
         await fetch("/api/clear", { method: "POST" });
+        selectedIds.clear();
+        lastCheckedId = "";
         activeId = "";
         lastRenderSig = "";
         await load(true);

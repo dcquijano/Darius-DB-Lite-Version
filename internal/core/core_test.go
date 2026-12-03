@@ -2463,6 +2463,29 @@ func TestMailpitMIMELaravelQuotedPrintableAndBackfill(t *testing.T) {
 	if len(list) != 1 || !strings.Contains(list[0].HTML, `href="`+wantURL+`"`) {
 		t.Fatalf("expected legacy message to auto-hydrate HTML on load, got: %+v", list)
 	}
+
+	// Verify bulk markReadIDs & deleteIDs
+	bDir := t.TempDir()
+	msBulk := loadMailStore(bDir)
+	m1 := msBulk.add("a@local", []string{"dev@local"}, "Subject: One\r\n\r\nBody 1")
+	m2 := msBulk.add("b@local", []string{"dev@local"}, "Subject: Two\r\n\r\nBody 2")
+	m3 := msBulk.add("c@local", []string{"dev@local"}, "Subject: Three\r\n\r\nBody 3")
+	msBulk.markReadIDs([]string{m1.ID, m3.ID})
+	for _, item := range msBulk.list() {
+		if (item.ID == m1.ID || item.ID == m3.ID) && !item.Read {
+			t.Fatalf("expected %s to be marked read", item.ID)
+		}
+		if item.ID == m2.ID && item.Read {
+			t.Fatalf("expected %s to remain unread", item.ID)
+		}
+	}
+	if removed := msBulk.deleteIDs([]string{m1.ID, m3.ID}); removed != 2 {
+		t.Fatalf("expected 2 deleted, got %d", removed)
+	}
+	rem := msBulk.list()
+	if len(rem) != 1 || rem[0].ID != m2.ID {
+		t.Fatalf("expected only %s remaining, got %+v", m2.ID, rem)
+	}
 }
 
 

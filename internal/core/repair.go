@@ -602,13 +602,44 @@ func (m *Manager) repairSingleEngine(id string, opts RepairOptions, usedPorts ma
 		}
 
 	case "redis":
-		dataDir := filepath.Join(m.p.Data, "redis")
-		_ = os.MkdirAll(dataDir, 0o755)
-		if !running {
-			tmpRdbs, _ := filepath.Glob(filepath.Join(dataDir, "temp-*.rdb"))
-			for _, tr := range tmpRdbs {
-				if os.Remove(tr) == nil {
-					add(cat, "Removed stale Redis temp RDB file ("+filepath.Base(tr)+")", "fixed")
+		redisDataDirs := []string{filepath.Join(m.p.Data, "redis")}
+		if matches, _ := filepath.Glob(filepath.Join(m.p.Data, "redis-*")); len(matches) > 0 {
+			redisDataDirs = append(redisDataDirs, matches...)
+		}
+		if ok {
+			activeDir := eng.DataDir(m.p, inst)
+			_ = os.MkdirAll(activeDir, 0o755)
+			redisDataDirs = append(redisDataDirs, activeDir)
+		}
+		seenDirs := map[string]bool{}
+		for _, dd := range redisDataDirs {
+			cleanDD := strings.ToLower(filepath.Clean(dd))
+			if seenDirs[cleanDD] || !dirExists(dd) {
+				continue
+			}
+			seenDirs[cleanDD] = true
+			if !running {
+				tmpRdbs, _ := filepath.Glob(filepath.Join(dd, "temp-*.rdb"))
+				for _, tr := range tmpRdbs {
+					if os.Remove(tr) == nil {
+						add(cat, "Removed stale Redis temp RDB file ("+filepath.Base(tr)+")", "fixed")
+					}
+				}
+			}
+		}
+		if ok && !running {
+			if re, isRedis := eng.(*redis); isRedis {
+				dataDir := re.DataDir(m.p, inst)
+				rdbPath := filepath.Join(dataDir, redisDBFilename(re.ConfigFile(m.p, inst)))
+				rctx, rcancel := context.WithTimeout(context.Background(), 15*time.Second)
+				compat, rdbVer, reason := re.checkRedisRDBCompatibility(rctx, m.p, inst, rdbPath)
+				rcancel()
+				if !compat {
+					if bak, berr := backupIncompatibleRedisRDB(rdbPath, rdbVer, reason, m.logf(id)); berr == nil {
+						add(cat, fmt.Sprintf("Backed up incompatible Redis snapshot to %s (%s)", filepath.Base(bak), reason), "fixed")
+					} else {
+						add(cat, fmt.Sprintf("Incompatible Redis snapshot %s (%s) — could not back up: %v", filepath.Base(rdbPath), reason, berr), "warn")
+					}
 				}
 			}
 		}

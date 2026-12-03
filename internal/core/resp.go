@@ -72,6 +72,41 @@ func dialRedis(s EngineSettings, db int) (*redisConn, error) {
 
 func (rc *redisConn) Close() error { return rc.c.Close() }
 
+// redisPingReady verifies Redis has finished loading its RDB/AOF dataset and entered
+// its main command loop (raw TCP connect alone can succeed before loadDataFromDisk
+// finishes and crashes on an incompatible RDB).
+func redisPingReady(s EngineSettings) bool {
+	port := s.Port
+	if port <= 0 {
+		port = 6379
+	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	c, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(350 * time.Millisecond))
+	if _, err := io.WriteString(c, "*1\r\n$4\r\nPING\r\n"); err != nil {
+		return false
+	}
+	r := bufio.NewReader(c)
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return false
+	}
+	line = strings.TrimSpace(line)
+	if strings.EqualFold(line, "+PONG") {
+		return true
+	}
+	// When requirepass is configured, Redis replies "-NOAUTH ..." only after startup
+	// and RDB loading have completed; "-LOADING ..." means dataset load is still in progress.
+	if strings.HasPrefix(line, "-NOAUTH") {
+		return true
+	}
+	return false
+}
+
 func (rc *redisConn) Do(args ...string) (interface{}, error) {
 	_ = rc.c.SetDeadline(time.Now().Add(15 * time.Second))
 	var b strings.Builder

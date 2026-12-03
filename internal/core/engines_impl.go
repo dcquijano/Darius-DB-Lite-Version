@@ -346,7 +346,15 @@ func (r *redis) exeDir(dir string) string {
 
 func (r *redis) Detect(dir string) bool                  { return r.exeDir(dir) != "" }
 func (r *redis) ClientBinDir(inst Installation) string   { return r.exeDir(inst.Dir) }
-func (r *redis) DataDir(p *Paths, _ Installation) string { return filepath.Join(p.Data, "redis") }
+func (r *redis) DataDir(p *Paths, inst Installation) string {
+	// One data folder per major.minor (e.g. data/redis-8.10) because Redis RDB
+	// snapshot formats (e.g. RDB v17 in Redis 8.12 vs v16 in 8.10) are not
+	// backward-compatible across versions.
+	if prefix := versionPrefix(inst.Version, 2); prefix != "" {
+		return filepath.Join(p.Data, "redis-"+prefix)
+	}
+	return filepath.Join(p.Data, "redis")
+}
 func (r *redis) ConfigFile(p *Paths, _ Installation) string {
 	return filepath.Join(p.EngineEtc("redis"), "redis.conf")
 }
@@ -365,17 +373,299 @@ maxmemory 256mb
 maxmemory-policy allkeys-lru
 `
 
+func redisDBFilename(cfgPath string) string {
+	b, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return "dump.rdb"
+	}
+	for _, raw := range strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "dbfilename") {
+			name := strings.Trim(fields[1], `"'`)
+			if name != "" && !strings.ContainsAny(name, `/\`) {
+				return name
+			}
+		}
+	}
+	return "dump.rdb"
+}
+
+// parseRedisRDBHeader reads the 9-byte REDISxxxx magic header and optional
+// redis-ver AUX field from an RDB snapshot file.
+func parseRedisRDBHeader(path string) (rdbVer int, redisVer string, validMagic bool, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, "", false, err
+	}
+	defer f.Close()
+	buf := make([]byte, 1024)
+	n, rerr := f.Read(buf)
+	if n < 9 {
+		if rerr != nil {
+			return 0, "", false, rerr
+		}
+		return 0, "", false, nil
+	}
+	buf = buf[:n]
+	if string(buf[:5]) != "REDIS" {
+		return 0, "", false, nil
+	}
+	v, convErr := strconv.Atoi(string(buf[5:9]))
+	if convErr != nil || v <= 0 {
+		return 0, "", false, nil
+	}
+	// Scan leading RDB_OPCODE_AUX (0xFA) length-prefixed string pairs for "redis-ver".
+	pos := 9
+	readAuxStr := func() (string, bool) {
+		if pos >= len(buf) {
+			return "", false
+		}
+		b0 := buf[pos]
+		pos++
+		switch b0 >> 6 {
+		case 0: // 6-bit length
+			l := int(b0 & 0x3F)
+			if pos+l > len(buf) {
+				return "", false
+			}
+			s := string(buf[pos : pos+l])
+			pos += l
+			return s, true
+		case 1: // 14-bit length
+			if pos >= len(buf) {
+				return "", false
+			}
+			l := (int(b0&0x3F) << 8) | int(buf[pos])
+			pos++
+			if pos+l > len(buf) {
+				return "", false
+			}
+			s := string(buf[pos : pos+l])
+			pos += l
+			return s, true
+		case 3: // special integer-encoded aux value (skip safely)
+			switch b0 & 0x3F {
+			case 0: // int8
+				pos++
+			case 1: // int16
+				pos += 2
+			case 2: // int32
+				pos += 4
+			default:
+				return "", false
+			}
+			if pos > len(buf) {
+				return "", false
+			}
+			return "", true
+		default:
+			return "", false
+		}
+	}
+	for pos < len(buf) && buf[pos] == 0xFA {
+		pos++
+		k, ok := readAuxStr()
+		if !ok {
+			break
+		}
+		val, ok := readAuxStr()
+		if !ok {
+			break
+		}
+		if k == "redis-ver" && val != "" {
+			redisVer = val
+			break
+		}
+	}
+	return v, redisVer, true, nil
+}
+
+// maxSupportedRedisRDBVersion returns the highest RDB format version supported
+// by known Redis releases (fallback when redis-check-rdb.exe is unavailable).
+func maxSupportedRedisRDBVersion(ver string) int {
+	v := strings.TrimSpace(ver)
+	if v == "" {
+		return 0
+	}
+	switch {
+	case compareVersions(v, "7.0") < 0:
+		return 9
+	case compareVersions(v, "7.2") < 0:
+		return 10
+	case compareVersions(v, "7.4") < 0:
+		return 11
+	case compareVersions(v, "8.2") < 0:
+		return 12
+	case compareVersions(v, "8.12") < 0:
+		return 16
+	default:
+		return 0
+	}
+}
+
+// checkRedisRDBCompatibility verifies whether rdbPath can be loaded by inst.
+func (r *redis) checkRedisRDBCompatibility(ctx context.Context, p *Paths, inst Installation, rdbPath string) (compatible bool, rdbVer int, reason string) {
+	st, err := os.Stat(rdbPath)
+	if err != nil || st.Size() == 0 {
+		return true, 0, ""
+	}
+	rdbVer, redisVer, validMagic, err := parseRedisRDBHeader(rdbPath)
+	if err != nil {
+		return true, 0, ""
+	}
+	if !validMagic {
+		return false, 0, "corrupted or unrecognized RDB snapshot header"
+	}
+
+	// Prefer the installation's own redis-check-rdb.exe for an authoritative check.
+	if exeDir := r.exeDir(inst.Dir); exeDir != "" {
+		checkExe := filepath.Join(exeDir, "redis-check-rdb.exe")
+		if fileExists(checkExe) {
+			argPath := rdbPath
+			if p != nil && p.Root != "" {
+				if rel, rerr := filepath.Rel(p.Root, rdbPath); rerr == nil && !strings.HasPrefix(rel, "..") {
+					argPath = filepath.ToSlash(rel)
+				}
+			}
+			checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			cmd := exec.Command(checkExe, argPath)
+			if p != nil && p.Root != "" {
+				cmd.Dir = p.Root
+			}
+			out, runErr := runCmdCapture(checkCtx, cmd, nil)
+			cancel()
+			if runErr == nil {
+				return true, rdbVer, ""
+			}
+			detail := extractRedisCheckRDBError(string(out))
+			if detail == "" {
+				if redisVer != "" {
+					detail = fmt.Sprintf("RDB format version %d (from Redis %s) is incompatible with Redis %s", rdbVer, redisVer, inst.Version)
+				} else {
+					detail = fmt.Sprintf("RDB format version %d is incompatible or corrupted for Redis %s", rdbVer, inst.Version)
+				}
+			} else if redisVer != "" {
+				detail = fmt.Sprintf("%s (saved by Redis %s)", detail, redisVer)
+			}
+			return false, rdbVer, detail
+		}
+	}
+
+	// Pure-Go fallback when redis-check-rdb.exe is not bundled.
+	if maxVer := maxSupportedRedisRDBVersion(inst.Version); maxVer > 0 && rdbVer > maxVer {
+		if redisVer != "" {
+			return false, rdbVer, fmt.Sprintf("RDB format version %d (from Redis %s) exceeds max v%d supported by Redis %s", rdbVer, redisVer, maxVer, inst.Version)
+		}
+		return false, rdbVer, fmt.Sprintf("RDB format version %d exceeds max v%d supported by Redis %s", rdbVer, maxVer, inst.Version)
+	}
+	if redisVer != "" && inst.Version != "" && compareVersions(versionPrefix(redisVer, 2), versionPrefix(inst.Version, 2)) > 0 && rdbVer >= 10 {
+		return false, rdbVer, fmt.Sprintf("RDB format version %d was created by newer Redis %s", rdbVer, redisVer)
+	}
+	return true, rdbVer, ""
+}
+
+func extractRedisCheckRDBError(output string) string {
+	for _, raw := range strings.Split(strings.ReplaceAll(output, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		low := strings.ToLower(line)
+		if strings.Contains(low, "can't handle rdb format") ||
+			strings.Contains(low, "wrong signature") ||
+			strings.Contains(low, "crc error") ||
+			strings.Contains(low, "short read") ||
+			strings.Contains(low, "corrupt") {
+			if idx := strings.Index(line, "] "); idx >= 0 && strings.HasPrefix(line, "[") {
+				line = strings.TrimSpace(line[idx+2:])
+			}
+			return line
+		}
+	}
+	return ""
+}
+
+func backupIncompatibleRedisRDB(rdbPath string, rdbVer int, reason string, logf func(string)) (string, error) {
+	tag := "incompatible"
+	if rdbVer > 0 {
+		tag = fmt.Sprintf("v%d", rdbVer)
+	}
+	bakPath := fmt.Sprintf("%s.%s.%s.bak", rdbPath, tag, time.Now().Format("20060102150405"))
+	if err := os.Rename(rdbPath, bakPath); err != nil {
+		return "", err
+	}
+	if logf != nil {
+		logf(fmt.Sprintf("Backed up incompatible Redis snapshot %s -> %s (%s)", filepath.Base(rdbPath), filepath.Base(bakPath), reason))
+	}
+	return bakPath, nil
+}
+
 func (r *redis) Prepare(ctx context.Context, p *Paths, inst Installation, s EngineSettings, logf func(string)) error {
-	if err := writeIfMissing(r.ConfigFile(p, inst), redisConf); err != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfgPath := r.ConfigFile(p, inst)
+	if err := writeIfMissing(cfgPath, redisConf); err != nil {
 		return err
 	}
-	return os.MkdirAll(r.DataDir(p, inst), 0o755)
+	_ = os.MkdirAll(p.Logs, 0o755)
+	dataDir := r.DataDir(p, inst)
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return err
+	}
+	// Clean stale crash temp-*.rdb files inside this data folder.
+	if tmpRdbs, err := filepath.Glob(filepath.Join(dataDir, "temp-*.rdb")); err == nil {
+		for _, tr := range tmpRdbs {
+			_ = os.Remove(tr)
+		}
+	}
+
+	dbFile := redisDBFilename(cfgPath)
+	targetRDB := filepath.Join(dataDir, dbFile)
+	legacyDir := filepath.Join(p.Data, "redis")
+
+	// One-time non-destructive migration from legacy shared data/redis/ when compatible.
+	if !fileExists(targetRDB) && !strings.EqualFold(filepath.Clean(dataDir), filepath.Clean(legacyDir)) {
+		legacyRDB := filepath.Join(legacyDir, dbFile)
+		if st, err := os.Stat(legacyRDB); err == nil && st.Size() > 0 {
+			ok, _, reason := r.checkRedisRDBCompatibility(ctx, p, inst, legacyRDB)
+			if ok {
+				if data, rerr := os.ReadFile(legacyRDB); rerr == nil {
+					if werr := os.WriteFile(targetRDB, data, 0o644); werr == nil && logf != nil {
+						logf(fmt.Sprintf("Migrated compatible legacy Redis snapshot data/redis/%s -> data/%s/%s", dbFile, filepath.Base(dataDir), dbFile))
+					}
+				}
+			} else if logf != nil {
+				logf(fmt.Sprintf("Skipped incompatible legacy data/redis/%s (%s) — starting cleanly in data/%s/", dbFile, reason, filepath.Base(dataDir)))
+			}
+		}
+	}
+
+	// Self-heal incompatible or corrupted snapshot inside the active Redis data folder.
+	if ok, rdbVer, reason := r.checkRedisRDBCompatibility(ctx, p, inst, targetRDB); !ok {
+		if _, err := backupIncompatibleRedisRDB(targetRDB, rdbVer, reason, logf); err != nil {
+			return fmt.Errorf("incompatible Redis snapshot %s (%s) could not be backed up: %w", targetRDB, reason, err)
+		}
+	}
+	return nil
 }
 
 func (r *redis) Start(p *Paths, inst Installation, s EngineSettings) (*StartSpec, error) {
 	// Relative, forward-slash paths keep Cygwin/MSYS2 builds happy even when
-	// the root folder contains spaces.
-	args := []string{"etc/redis/redis.conf", "--port", strconv.Itoa(s.Port), "--dir", "data/redis"}
+	// the root folder contains spaces. Passing --logfile relative to --dir ensures
+	// MSYS2 redis-server writes startup & fatal RDB errors directly to logs/redis.log
+	// instead of dropping buffered stdout when launched with CREATE_NO_WINDOW.
+	dataDirName := filepath.Base(r.DataDir(p, inst))
+	args := []string{
+		"etc/redis/redis.conf",
+		"--port", strconv.Itoa(s.Port),
+		"--dir", "data/" + dataDirName,
+		"--logfile", "../../logs/redis.log",
+	}
 	if s.Password != "" {
 		args = append(args, "--requirepass", s.Password)
 	}

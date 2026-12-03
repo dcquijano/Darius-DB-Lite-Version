@@ -491,6 +491,9 @@ func (m *Manager) Start(id string) error {
 		if id == "mssql" && eng.PidOf(m.p, inst) > 0 {
 			return true
 		}
+		if id == "redis" {
+			return redisPingReady(es)
+		}
 		return portInUse(es.Port)
 	})
 	m.mu.Lock()

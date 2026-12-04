@@ -650,28 +650,112 @@ func (m *Manager) Restart(id string) error {
 	return m.Start(id)
 }
 
-// StartAll starts every enabled, installed engine in parallel.
-func (m *Manager) StartAll() error {
-	return m.forAll(func(id string) error {
+// startTargetIDs returns the ordered list of installed engine IDs to start.
+// When fallbackAllInstalled is true (explicit "Start All") and no installed dashboard
+// engines have Enabled=true, it falls back to all installed dashboard engines so
+// clicking "Start All" after clearing Auto Run still starts the installed stack.
+// Standalone PHP is skipped when Apache is installed (PHP runs inside Apache 2.4),
+// and parallel MariaDB/MySQL collisions on the same port (e.g. 3306) are avoided.
+func (m *Manager) startTargetIDs(fallbackAllInstalled bool) []string {
+	apCfg := m.st.Engine("apache")
+	_, hasApache := FindInstallation(m.p, "apache", apCfg.Version)
+
+	var enabledInstalled []string
+	var allInstalled []string
+	for _, id := range EngineIDs {
+		if id == "php" && hasApache {
+			continue
+		}
 		es := m.st.Engine(id)
-		if !es.Enabled {
-			return nil
-		}
 		if _, ok := FindInstallation(m.p, id, es.Version); !ok {
-			return nil
+			continue
 		}
-		// Avoid parallel port collision when both MariaDB and MySQL are enabled on the same port (e.g. 3306).
-		if id == "mysql" && !m.IsRunning("mysql") {
-			maria := m.st.Engine("mariadb")
-			if maria.Enabled && maria.Port == es.Port {
-				if _, hasMaria := FindInstallation(m.p, "mariadb", maria.Version); hasMaria {
-					m.logf("mysql")(fmt.Sprintf("Skipping MySQL in Start All because MariaDB is also enabled on port %d (change MySQL port to 3307 in Settings to run both)", es.Port))
-					return nil
+		allInstalled = append(allInstalled, id)
+		if es.Enabled {
+			enabledInstalled = append(enabledInstalled, id)
+		}
+	}
+
+	targets := enabledInstalled
+	if len(targets) == 0 && fallbackAllInstalled {
+		targets = allInstalled
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	// Avoid parallel port collision when both MariaDB and MySQL are targeted on the same port (e.g. 3306).
+	hasMaria, hasMySQL := false, false
+	for _, id := range targets {
+		if id == "mariadb" {
+			hasMaria = true
+		} else if id == "mysql" {
+			hasMySQL = true
+		}
+	}
+	if hasMaria && hasMySQL {
+		mariaPort := m.st.Engine("mariadb").Port
+		mysqlPort := m.st.Engine("mysql").Port
+		if mariaPort == mysqlPort {
+			skipID := "mysql"
+			keepName := "MariaDB"
+			if m.IsRunning("mysql") && !m.IsRunning("mariadb") {
+				skipID = "mariadb"
+				keepName = "MySQL"
+			}
+			m.logf(skipID)(fmt.Sprintf("Skipping %s in Start All because %s is also included on port %d (change one port to 3307 in Settings to run both)", strings.ToUpper(skipID), keepName, mariaPort))
+			filtered := targets[:0]
+			for _, id := range targets {
+				if id != skipID {
+					filtered = append(filtered, id)
 				}
 			}
+			targets = filtered
 		}
-		return m.Start(id)
-	})
+	}
+	return targets
+}
+
+func (m *Manager) startIDs(targets []string) error {
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []string
+	for _, id := range targets {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			if err := m.Start(id); err != nil {
+				mu.Lock()
+				errs = append(errs, err.Error())
+				mu.Unlock()
+			}
+		}(id)
+	}
+	wg.Wait()
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "\n"))
+	}
+	return nil
+}
+
+// StartAll starts every enabled, installed engine in parallel. If no installed
+// engines are marked Enabled (e.g. Auto Run was cleared), it falls back to starting
+// all installed dashboard engines so the Start All button always works as expected.
+func (m *Manager) StartAll() error {
+	targets := m.startTargetIDs(true)
+	if len(targets) == 0 {
+		return errors.New("no database or web engines are installed yet — open Versions to download one")
+	}
+	return m.startIDs(targets)
+}
+
+// StartAutoRun starts only engines explicitly marked Enabled for Auto Run on app launch.
+func (m *Manager) StartAutoRun() error {
+	targets := m.startTargetIDs(false)
+	if len(targets) == 0 {
+		return nil
+	}
+	return m.startIDs(targets)
 }
 
 // ClearErrorsForPrereq clears StateError on engines unblocked by installing prereqID.

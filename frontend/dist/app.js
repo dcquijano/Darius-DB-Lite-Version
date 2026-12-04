@@ -3812,7 +3812,7 @@
             ${autoRunOn ? "⚡ Auto Run: ON" : "⭘ Auto Run: OFF"}
           </button>
           <span class="muted" style="font-size:11.5px">
-            ${autoNames.length ? "Selected: <strong>" + esc(autoNames.join(" + ")) + "</strong>" : "No services selected"}
+            ${autoNames.length ? "Selected: <strong>" + esc(autoNames.join(" + ")) + "</strong>" : "No Auto Run selected (Start All runs all installed)"}
           </span>
         </div>
         <div class="auto-run-pills">${autoRunPillsHtml}</div>
@@ -6669,15 +6669,47 @@
     $("btnStartAll").onclick = async () => {
       const btn = $("btnStartAll");
       if (btn.disabled) return;
+      const visibleInstalled = (state.statuses || []).filter(
+        (s) => s.engine !== "php" && s.installations && s.installations.length > 0
+      );
+      if (visibleInstalled.length === 0) {
+        toast("No engines installed yet — open Versions to download one", "info");
+        return;
+      }
+      const engSettings = state.settings?.engines || {};
+      const enabledInstalled = visibleInstalled.filter((s) => !!engSettings[s.engine]?.enabled);
       const prevHtml = btn.innerHTML;
       btn.disabled = true;
       btn.textContent = "⏳ Starting...";
-      toast("Starting enabled services...", "info");
+      toast(
+        enabledInstalled.length > 0
+          ? `Starting ${enabledInstalled.length} selected service(s)...`
+          : `No Auto Run services selected — starting all ${visibleInstalled.length} installed service(s)...`,
+        "info"
+      );
       try {
         await api().StartAll();
         state.statuses = (await api().Status()) || [];
         renderDashboard();
+        const runningList = state.statuses.filter((s) => s.engine !== "php" && s.state === "running");
+        const targetList = enabledInstalled.length > 0 ? enabledInstalled : visibleInstalled;
+        const maria = targetList.find((s) => s.engine === "mariadb");
+        const mysql = targetList.find((s) => s.engine === "mysql");
+        const sharedPortNote =
+          maria && mysql && maria.port === mysql.port && runningList.some((s) => s.engine === "mariadb") && !runningList.some((s) => s.engine === "mysql")
+            ? ` (MySQL skipped — shares port ${maria.port} with MariaDB)`
+            : "";
+        toast(
+          runningList.length > 0
+            ? `Started ${runningList.length} service(s)${sharedPortNote}`
+            : "No services started — check Service Logs for details",
+          runningList.length > 0 ? "ok" : "err"
+        );
       } catch (e) {
+        try {
+          state.statuses = (await api().Status()) || [];
+          renderDashboard();
+        } catch { }
         toast(errMsg(e), "err");
       } finally {
         btn.disabled = false;

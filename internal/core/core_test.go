@@ -2488,6 +2488,82 @@ func TestMailpitMIMELaravelQuotedPrintableAndBackfill(t *testing.T) {
 	}
 }
 
+func TestStartTargetIDsFallbackAndPortCollision(t *testing.T) {
+	root := t.TempDir()
+	p := NewPaths(root)
+	if err := p.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	// Seed fake installations for apache, php, mariadb, mysql, redis
+	for _, item := range []struct{ eng, dir, bin string }{
+		{"apache", "apache-2.4.71", filepath.Join("bin", "httpd.exe")},
+		{"php", "php-8.6.0", "php.exe"},
+		{"mariadb", "mariadb-13.1.2", filepath.Join("bin", "mariadbd.exe")},
+		{"mysql", "mysql-26.10.0", filepath.Join("bin", "mysqld.exe")},
+		{"redis", "redis-8.10.3", "redis-server.exe"},
+	} {
+		full := filepath.Join(p.EngineBin(item.eng), item.dir, item.bin)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("MZ"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	st := LoadSettings(root)
+	// Disable all engines (simulating Auto Run -> Clear)
+	if err := st.Update(func(s *Settings) {
+		for _, es := range s.Engines {
+			es.Enabled = false
+		}
+		s.Engines["mariadb"].Port = 3306
+		s.Engines["mysql"].Port = 3306
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(p, st, nil)
+
+	// StartAutoRun (fallbackAllInstalled=false) must respect empty selection
+	if got := mgr.startTargetIDs(false); len(got) != 0 {
+		t.Fatalf("expected 0 targets when fallbackAllInstalled=false and all disabled, got %v", got)
+	}
+
+	// StartAll (fallbackAllInstalled=true) must fall back to all installed dashboard engines,
+	// skip standalone php when apache is installed, and skip mysql on shared port 3306.
+	got := mgr.startTargetIDs(true)
+	has := func(list []string, id string) bool {
+		for _, v := range list {
+			if v == id {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(got, "apache") || !has(got, "mariadb") || !has(got, "redis") {
+		t.Fatalf("expected apache, mariadb, redis in fallback targets, got %v", got)
+	}
+	if has(got, "php") {
+		t.Fatalf("expected standalone php to be skipped when apache is installed, got %v", got)
+	}
+	if has(got, "mysql") {
+		t.Fatalf("expected mysql to be skipped when sharing port 3306 with mariadb, got %v", got)
+	}
+
+	// When MySQL is moved to port 3307 and only mariadb+mysql are enabled, both must be targeted
+	if err := st.Update(func(s *Settings) {
+		s.Engines["mysql"].Enabled = true
+		s.Engines["mysql"].Port = 3307
+		s.Engines["mariadb"].Enabled = true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotBoth := mgr.startTargetIDs(true)
+	if !has(gotBoth, "mariadb") || !has(gotBoth, "mysql") || has(gotBoth, "redis") {
+		t.Fatalf("expected only enabled mariadb + mysql (on distinct ports), got %v", gotBoth)
+	}
+}
+
 
 
 

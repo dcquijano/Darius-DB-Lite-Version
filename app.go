@@ -137,7 +137,7 @@ func (a *App) startup(ctx context.Context) {
 	}
 
 	if a.settings.Get().AutoStartServices && !a.skipAdopt && !a.justUpdated {
-		go func() { _ = a.mgr.StartAll() }()
+		go func() { _ = a.mgr.StartAutoRun() }()
 	}
 }
 

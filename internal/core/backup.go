@@ -681,6 +681,9 @@ func newMySQLImportSanitizeReader(r io.Reader, targetIsMariaDB, isRemote bool) *
 		targetIsMariaDB: targetIsMariaDB,
 		isRemote:        isRemote,
 		firstLine:       true,
+		// Disable strict/NO_ZERO_DATE for the import session so legacy '0000-00-00' dates
+		// from production dumps import cleanly without ERROR 1292 while preserving id=0 rows.
+		pending: []byte("SET SESSION sql_mode='NO_AUTO_VALUE_ON_ZERO';\n"),
 	}
 }
 
@@ -860,7 +863,7 @@ func mysqlImportSQLWithProgressCtx(ctx context.Context, p *Paths, engine string,
 		if s.Password != "" {
 			args = append([]string{"-p" + s.Password}, args...)
 		}
-		impCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+		impCtx, cancel := context.WithTimeout(ctx, 60*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(impCtx, cli, args...)
 		cmd.WaitDelay = 2 * time.Second
@@ -987,7 +990,7 @@ func mysqlWriteGoDumpCtx(ctx context.Context, engine string, s EngineSettings, d
 	bw := bufio.NewWriterSize(f, 256*1024)
 	defer bw.Flush()
 
-	fmt.Fprintf(bw, "-- Darius DB (Lite Version 0.1.6) Binary-Safe SQL Export\n-- Engine: %s  Database: %s\n\nSET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\nSET UNIQUE_CHECKS=0;\nSET AUTOCOMMIT=0;\n\n", engine, dbName)
+	fmt.Fprintf(bw, "-- Darius DB (Lite Version 0.1.6) Binary-Safe SQL Export\n-- Engine: %s  Database: %s\n\nSET NAMES utf8mb4;\nSET SESSION sql_mode='NO_AUTO_VALUE_ON_ZERO';\nSET FOREIGN_KEY_CHECKS=0;\nSET UNIQUE_CHECKS=0;\nSET AUTOCOMMIT=0;\n\n", engine, dbName)
 
 	for i, t := range todo {
 		if err := ctx.Err(); err != nil {
@@ -2051,7 +2054,7 @@ func mysqlExportTablesSQLWithProgressCtx(ctx context.Context, p *Paths, engine s
 		if s.Password != "" {
 			args = append([]string{"-p" + s.Password}, args...)
 		}
-		expCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+		expCtx, cancel := context.WithTimeout(ctx, 60*time.Minute)
 		defer cancel()
 		cmd := exec.CommandContext(expCtx, dump, args...)
 		cmd.WaitDelay = 2 * time.Second

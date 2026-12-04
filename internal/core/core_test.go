@@ -2587,7 +2587,10 @@ func TestMySQLImportSanitizeReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := string(gotBytes)
-	if strings.HasPrefix(got, "\xEF\xBB\xBF") {
+	if !strings.HasPrefix(got, "SET SESSION sql_mode='NO_AUTO_VALUE_ON_ZERO';\n") {
+		t.Fatalf("expected non-strict sql_mode preamble at start of import stream, got:\n%s", got)
+	}
+	if strings.Contains(got, "\xEF\xBB\xBF") {
 		t.Fatal("expected UTF-8 BOM to be stripped")
 	}
 	if strings.Contains(got, "SET @@GLOBAL.GTID_PURGED=/*!80000") {

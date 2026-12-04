@@ -643,6 +643,147 @@ func appendMySQLClientConnArgs(cliPath string, s EngineSettings, args []string) 
 	return args
 }
 
+var (
+	mysqlGtidPurgedStartRe  = regexp.MustCompile(`(?i)^(?:/\*!\d+\s+)?SET\s+(?:@@GLOBAL\.|GLOBAL\s+)GTID_PURGED\b`)
+	mysqlDumpLogBinRe       = regexp.MustCompile(`(?i)^(?:/\*!\d+\s+)?SET\s+(?:@MYSQLDUMP_TEMP_LOG_BIN\b|(?:@@SESSION\.|SESSION\s+)SQL_LOG_BIN\b)`)
+	mariadbSandboxLineRe    = regexp.MustCompile(`(?i)^/\*!999999\\-.*?\*/\s*;?\s*$`)
+	mysql8EncryptionHintRe  = regexp.MustCompile(`(?i)/\*!80016\s+DEFAULT\s+ENCRYPTION\s*=\s*'[YN]'\s*\*/`)
+	mysql8CollateBinRe      = regexp.MustCompile(`(?i)\butf8mb4_(?:[a-z0-9]+_)?0900_(?:bin|as_cs)\b`)
+	mysql8CollateCIRe       = regexp.MustCompile(`(?i)\butf8mb4_(?:[a-z0-9]+_)?0900_[a-z0-9_]+\b`)
+	mariadbCollateBinRe     = regexp.MustCompile(`(?i)\butf8mb4_uca1400_(?:as_cs|bin)\b`)
+	mariadbCollateCIRe      = regexp.MustCompile(`(?i)\butf8mb4_uca1400_[a-z0-9_]+\b`)
+	mysqlRemoteDefinerCmtRe = regexp.MustCompile(`(?i)/\*!500(?:13|17)\s+DEFINER\s*=\s*\S+(?:\s+SQL\s+SECURITY\s+\w+)?\s*\*/`)
+)
+
+// mysqlCompatSanitizeReader streams a MySQL/MariaDB SQL dump line-by-line (supporting arbitrarily
+// large INSERT lines without Scanner token limits) and normalizes cross-engine dump statements:
+//   - Strips single-line and multi-line SET @@GLOBAL.GTID_PURGED (fails with ERROR 1193 on MariaDB
+//     and ERROR 1227/3546 on non-SUPER or non-empty MySQL servers).
+//   - Strips mysqldump SQL_LOG_BIN session toggles (require SUPER/SESSION_VARIABLES_ADMIN).
+//   - Strips MariaDB's /*!999999\- enable the sandbox mode */ line so dumps also import into MySQL.
+//   - Maps MySQL 8 utf8mb4_0900_* collations -> utf8mb4_unicode_ci/utf8mb4_bin and strips
+//     /*!80016 DEFAULT ENCRYPTION=... */ when importing into MariaDB (and maps MariaDB
+//     utf8mb4_uca1400_* collations when importing into MySQL), strictly skipping INSERT/REPLACE rows.
+//   - Strips leading UTF-8 BOM on line 1 (safe under --binary-mode=1).
+type mysqlCompatSanitizeReader struct {
+	br              *bufio.Reader
+	targetIsMariaDB bool
+	isRemote        bool
+	firstLine       bool
+	skipUntilSemi   bool
+	pending         []byte
+	eof             bool
+}
+
+func newMySQLImportSanitizeReader(r io.Reader, targetIsMariaDB, isRemote bool) *mysqlCompatSanitizeReader {
+	return &mysqlCompatSanitizeReader{
+		br:              bufio.NewReaderSize(r, 256*1024),
+		targetIsMariaDB: targetIsMariaDB,
+		isRemote:        isRemote,
+		firstLine:       true,
+	}
+}
+
+func isSQLDataLine(trimmed []byte) bool {
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '(' {
+		return true
+	}
+	if len(trimmed) >= 7 {
+		if (trimmed[0] == 'I' || trimmed[0] == 'i') && strings.EqualFold(string(trimmed[:7]), "INSERT ") {
+			return true
+		}
+	}
+	if len(trimmed) >= 8 {
+		if (trimmed[0] == 'R' || trimmed[0] == 'r') && strings.EqualFold(string(trimmed[:8]), "REPLACE ") {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *mysqlCompatSanitizeReader) sanitizeLine(line []byte) []byte {
+	if s.firstLine {
+		s.firstLine = false
+		if len(line) >= 3 && line[0] == 0xEF && line[1] == 0xBB && line[2] == 0xBF {
+			line = line[3:]
+		}
+	}
+	trimmed := bytes.TrimSpace(line)
+
+	if s.skipUntilSemi {
+		if bytes.HasSuffix(trimmed, []byte(";")) {
+			s.skipUntilSemi = false
+		}
+		return []byte("-- [darius-compat] skipped GTID_PURGED continuation\n")
+	}
+
+	if len(trimmed) == 0 || isSQLDataLine(trimmed) {
+		return line
+	}
+
+	// Fast path: skip regex work for ordinary DDL/comment lines that have none of the target tokens.
+	if bytes.Contains(trimmed, []byte("GTID_PURGED")) || bytes.Contains(trimmed, []byte("gtid_purged")) {
+		if mysqlGtidPurgedStartRe.Match(trimmed) {
+			if !bytes.HasSuffix(trimmed, []byte(";")) {
+				s.skipUntilSemi = true
+			}
+			return []byte("-- [darius-compat] skipped GTID_PURGED\n")
+		}
+	}
+	if bytes.Contains(trimmed, []byte("LOG_BIN")) || bytes.Contains(trimmed, []byte("log_bin")) {
+		if mysqlDumpLogBinRe.Match(trimmed) {
+			return []byte("-- [darius-compat] skipped SQL_LOG_BIN\n")
+		}
+	}
+	if bytes.Contains(trimmed, []byte("999999")) && mariadbSandboxLineRe.Match(trimmed) {
+		return []byte("-- [darius-compat] skipped sandbox directive\n")
+	}
+
+	out := line
+	if s.targetIsMariaDB {
+		if bytes.Contains(out, []byte("0900")) {
+			out = mysql8CollateBinRe.ReplaceAll(out, []byte("utf8mb4_bin"))
+			out = mysql8CollateCIRe.ReplaceAll(out, []byte("utf8mb4_unicode_ci"))
+		}
+		if bytes.Contains(out, []byte("80016")) {
+			out = mysql8EncryptionHintRe.ReplaceAll(out, nil)
+		}
+	} else {
+		if bytes.Contains(out, []byte("uca1400")) || bytes.Contains(out, []byte("UCA1400")) {
+			out = mariadbCollateBinRe.ReplaceAll(out, []byte("utf8mb4_bin"))
+			out = mariadbCollateCIRe.ReplaceAll(out, []byte("utf8mb4_unicode_ci"))
+		}
+	}
+	if s.isRemote && (bytes.Contains(out, []byte("DEFINER")) || bytes.Contains(out, []byte("definer"))) {
+		out = mysqlRemoteDefinerCmtRe.ReplaceAll(out, nil)
+	}
+	return out
+}
+
+func (s *mysqlCompatSanitizeReader) Read(p []byte) (int, error) {
+	for len(s.pending) == 0 {
+		if s.eof {
+			return 0, io.EOF
+		}
+		line, err := s.br.ReadBytes('\n')
+		if err == io.EOF {
+			s.eof = true
+			if len(line) == 0 {
+				return 0, io.EOF
+			}
+		} else if err != nil {
+			return 0, err
+		}
+		s.pending = s.sanitizeLine(line)
+	}
+	n := copy(p, s.pending)
+	s.pending = s.pending[n:]
+	return n, nil
+}
+
 func isMySQLBinaryCol(dbType string) bool {
 	up := strings.ToUpper(dbType)
 	return strings.Contains(up, "BLOB") || strings.Contains(up, "BINARY")
@@ -672,7 +813,12 @@ func mysqlImportSQLWithProgressCtx(ctx context.Context, p *Paths, engine string,
 	}
 	host := fallbackStr(strings.TrimSpace(s.Host), "127.0.0.1")
 	isRemote := !strings.EqualFold(host, "127.0.0.1") && !strings.EqualFold(host, "localhost")
+	targetIsMariaDB := engine == "mariadb"
 	if db, err := openSQL(engine, s, ""); err == nil {
+		var ver string
+		if db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&ver) == nil && ver != "" {
+			targetIsMariaDB = strings.Contains(strings.ToLower(ver), "mariadb")
+		}
 		if !isRemote || !strings.EqualFold(targetDB, s.DefaultDB) {
 			_, _ = db.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS "+quoteIdent(engine, targetDB)+" CHARACTER SET utf8mb4")
 		}
@@ -719,11 +865,11 @@ func mysqlImportSQLWithProgressCtx(ctx context.Context, p *Paths, engine string,
 		cmd := exec.CommandContext(impCtx, cli, args...)
 		cmd.WaitDelay = 2 * time.Second
 		hideWindow(cmd)
+		var src io.Reader = f
 		if onBytes != nil && totalBytes > 0 {
-			cmd.Stdin = &countingProgressReader{r: f, total: totalBytes, onBytes: onBytes}
-		} else {
-			cmd.Stdin = f
+			src = &countingProgressReader{r: f, total: totalBytes, onBytes: onBytes}
 		}
+		cmd.Stdin = newMySQLImportSanitizeReader(src, targetIsMariaDB, isRemote)
 		out, err := cmd.CombinedOutput()
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -734,10 +880,15 @@ func mysqlImportSQLWithProgressCtx(ctx context.Context, p *Paths, engine string,
 		return nil
 	}
 
-	// Fallback: execute via Go SQL driver (MultiStatements=true)
-	b, err := os.ReadFile(sqlPath)
+	// Fallback: execute via Go SQL driver (MultiStatements=true) using the same compatibility sanitizer
+	f, err := os.Open(sqlPath)
 	if err != nil {
 		return err
+	}
+	b, rerr := io.ReadAll(newMySQLImportSanitizeReader(f, targetIsMariaDB, isRemote))
+	_ = f.Close()
+	if rerr != nil {
+		return rerr
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1881,6 +2032,9 @@ func mysqlExportTablesSQLWithProgressCtx(ctx context.Context, p *Paths, engine s
 			"--quick",
 			"--default-character-set=utf8mb4",
 			"--max-allowed-packet=256M",
+		}
+		if strings.HasPrefix(strings.ToLower(filepath.Base(dump)), "mysqldump") {
+			args = append(args, "--set-gtid-purged=OFF")
 		}
 		args = appendMySQLClientConnArgs(dump, s, args)
 		if includeRoutines && len(tables) == 0 {

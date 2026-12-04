@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2561,6 +2562,71 @@ func TestStartTargetIDsFallbackAndPortCollision(t *testing.T) {
 	gotBoth := mgr.startTargetIDs(true)
 	if !has(gotBoth, "mariadb") || !has(gotBoth, "mysql") || has(gotBoth, "redis") {
 		t.Fatalf("expected only enabled mariadb + mysql (on distinct ports), got %v", gotBoth)
+	}
+}
+
+func TestMySQLImportSanitizeReader(t *testing.T) {
+	// MySQL 8 dump imported into MariaDB (single & multi-line GTID_PURGED, SQL_LOG_BIN, 0900 collations, 80016 encryption, BOM)
+	rawMySQL8 := "\xEF\xBB\xBF" +
+		"/*!999999\\- enable the sandbox mode */\n" +
+		"SET @MYSQLDUMP_TEMP_LOG_BIN = @@SESSION.SQL_LOG_BIN;\n" +
+		"SET @@SESSION.SQL_LOG_BIN= 0;\n" +
+		"SET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ '1ac04016-ea2c-11f1-8725-b42e9946fe27:1-16715';\n" +
+		"SET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ '1ac04016-ea2c-11f1-8725-b42e9946fe27:1-100,\n" +
+		"2bd15127-fb3d-11f1-9836-c53fa057gf38:1-50';\n" +
+		"CREATE DATABASE `app` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */;\n" +
+		"CREATE TABLE `users` (\n" +
+		"  `id` int NOT NULL,\n" +
+		"  `code` varchar(32) COLLATE utf8mb4_0900_as_cs NOT NULL\n" +
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;\n" +
+		"INSERT INTO `users` VALUES (1,'utf8mb4_0900_ai_ci'),(2,'SET @@GLOBAL.GTID_PURGED=1');\n" +
+		"SET @@SESSION.SQL_LOG_BIN = @MYSQLDUMP_TEMP_LOG_BIN;\n"
+
+	gotBytes, err := io.ReadAll(newMySQLImportSanitizeReader(strings.NewReader(rawMySQL8), true, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+	if strings.HasPrefix(got, "\xEF\xBB\xBF") {
+		t.Fatal("expected UTF-8 BOM to be stripped")
+	}
+	if strings.Contains(got, "SET @@GLOBAL.GTID_PURGED=/*!80000") {
+		t.Fatalf("expected GTID_PURGED statements to be stripped, got:\n%s", got)
+	}
+	if strings.Contains(got, "2bd15127-fb3d-11f1") {
+		t.Fatalf("expected multi-line GTID_PURGED continuation to be stripped, got:\n%s", got)
+	}
+	if strings.Contains(got, "SQL_LOG_BIN") && strings.Contains(got, "SET @@SESSION.SQL_LOG_BIN") {
+		t.Fatalf("expected SQL_LOG_BIN statements to be stripped, got:\n%s", got)
+	}
+	if strings.Contains(got, "999999\\-") {
+		t.Fatalf("expected sandbox directive to be stripped, got:\n%s", got)
+	}
+	if strings.Contains(got, "DEFAULT ENCRYPTION") {
+		t.Fatalf("expected /*!80016 DEFAULT ENCRYPTION */ to be stripped for MariaDB, got:\n%s", got)
+	}
+	if !strings.Contains(got, "COLLATE=utf8mb4_unicode_ci") || !strings.Contains(got, "COLLATE utf8mb4_bin") {
+		t.Fatalf("expected MySQL 8 collations mapped to MariaDB-safe collations, got:\n%s", got)
+	}
+	// Crucial: INSERT row payload must remain completely untouched
+	if !strings.Contains(got, "INSERT INTO `users` VALUES (1,'utf8mb4_0900_ai_ci'),(2,'SET @@GLOBAL.GTID_PURGED=1');") {
+		t.Fatalf("INSERT data line must not be modified, got:\n%s", got)
+	}
+
+	// MariaDB 13 dump imported into Oracle MySQL (uca1400 collations + remote DEFINER)
+	rawMaria := "/*!999999\\- enable the sandbox mode */\n" +
+		"CREATE TABLE `items` (`name` varchar(64) COLLATE utf8mb4_uca1400_ai_ci) COLLATE=utf8mb4_uca1400_as_cs;\n" +
+		"CREATE /*!50013 DEFINER=`root`@`localhost` SQL SECURITY DEFINER */ VIEW `v_items` AS SELECT 1;\n"
+	gotMyBytes, err := io.ReadAll(newMySQLImportSanitizeReader(strings.NewReader(rawMaria), false, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotMy := string(gotMyBytes)
+	if strings.Contains(gotMy, "uca1400") {
+		t.Fatalf("expected MariaDB uca1400 collations mapped for MySQL, got:\n%s", gotMy)
+	}
+	if strings.Contains(gotMy, "DEFINER=") {
+		t.Fatalf("expected remote DEFINER comment stripped, got:\n%s", gotMy)
 	}
 }
 
